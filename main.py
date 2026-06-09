@@ -1782,7 +1782,7 @@ async def twilio_inbound(request: Request):
                         updated_at = NOW(),
                         card_id = COALESCE(%s, card_id)
                     WHERE phone = %s AND environment_id = %s
-                """, (card_id, normalized_phone, environment_id))
+                """, (card_id, lookup_phone, environment_id))
                 if update_cur.rowcount > 0:
                     print(f"[TWILIO_INBOUND] ✅ Updated last_inbound_at and card_id for conversation (environment {environment_id}, card_id={card_id})", flush=True)
                 else:
@@ -1798,7 +1798,7 @@ async def twilio_inbound(request: Request):
                                     last_inbound_at = NOW(),
                                     card_id = COALESCE(EXCLUDED.card_id, conversations.card_id),
                                     updated_at = NOW()
-                            """, (normalized_phone, card_id, result.get("next_state", "initial_outreach"), environment_id, rep_user_id))
+                            """, (lookup_phone, card_id, result.get("next_state", "initial_outreach"), environment_id, rep_user_id))
                             print(f"[TWILIO_INBOUND] ✅ Created/updated conversation for lead", flush=True)
                         except psycopg2.ProgrammingError:
                             # Fallback if environment_id column doesn't exist
@@ -1809,7 +1809,7 @@ async def twilio_inbound(request: Request):
                                     last_inbound_at = NOW(),
                                     card_id = COALESCE(EXCLUDED.card_id, conversations.card_id),
                                     updated_at = NOW()
-                            """, (normalized_phone, card_id, result.get("next_state", "initial_outreach")))
+                            """, (lookup_phone, card_id, result.get("next_state", "initial_outreach")))
                             print(f"[TWILIO_INBOUND] ✅ Created/updated conversation for lead (legacy mode)", flush=True)
             except psycopg2.ProgrammingError:
                 # Fallback if environment_id column doesn't exist
@@ -1819,7 +1819,7 @@ async def twilio_inbound(request: Request):
                         updated_at = NOW(),
                         card_id = COALESCE(%s, card_id)
                     WHERE phone = %s
-                """, (card_id, normalized_phone))
+                """, (card_id, lookup_phone))
                 if update_cur.rowcount > 0:
                     print(f"[TWILIO_INBOUND] ✅ Updated last_inbound_at and card_id for conversation (legacy mode, card_id={card_id})", flush=True)
                 else:
@@ -1834,14 +1834,31 @@ async def twilio_inbound(request: Request):
         if not card and card_id:
             print(f"[TWILIO_INBOUND] 🔍 Card not loaded yet, fetching by card_id: {card_id}", flush=True)
             card = get_card(conn, card_id)
+
+        # Detect test numbers early — must run before card-assignment gate
+        force_send = False
+        is_test_number = False
+        if card and card.get("card_data"):
+            card_data = card["card_data"]
+            metadata = card_data.get("metadata") or {}
+            force_send = bool(metadata.get("force_send") or card_data.get("force_send"))
+            card_name = (card_data.get("name") or "").lower()
+            is_test_number = "test" in card_name or force_send
+        test_numbers = [
+            os.getenv("TWILIO_PHONE_NUMBER", ""),
+            "+19843695080",
+            "+19194436288",
+        ]
+        if normalized_phone in [n for n in test_numbers if n]:
+            is_test_number = True
+        if is_test_number:
+            print(f"[TWILIO_INBOUND] ✅ TEST NUMBER detected early: {normalized_phone}", flush=True)
         
         # Generate reply message using configured Markov responses
         reply_text = None
         next_state = None  # Define at higher scope for campaign suppression check
         
-        # 🔒 SAFETY INVARIANT: Check if card is assigned before auto-responding
-        # Do not auto-respond to unassigned cards (prevents spam loops)
-        # ✅ OPTION A: Auto-assign on first inbound to conversation owner
+        # Card assignment gate — rep-owned conversations need assignment; owner-owned do not
         card_assigned = False
         if card_id:
             from backend.assignments import get_card_assignment, assign_card_to_rep
@@ -1851,39 +1868,43 @@ async def twilio_inbound(request: Request):
             if not card_assigned:
                 print(f"[TWILIO_INBOUND] 🔍 Card {card_id} is not assigned", flush=True)
                 
-                # Auto-assign to conversation owner (rep_user_id) if available
                 if rep_user_id:
+                    # Rep blast owns automation — auto-assign on first inbound
                     print(f"[TWILIO_INBOUND] 🔄 Auto-assigning card to conversation owner: {rep_user_id}", flush=True)
                     assign_success = assign_card_to_rep(
                         conn=conn,
                         card_id=card_id,
                         user_id=rep_user_id,
-                        assigned_by=rep_user_id,  # Self-assigned via inbound
+                        assigned_by=rep_user_id,
                         notes="Auto-assigned on first inbound message"
                     )
                     if assign_success:
                         print(f"[TWILIO_INBOUND] ✅ Card auto-assigned successfully to {rep_user_id}", flush=True)
                         card_assigned = True
-                        # Re-fetch assignment to ensure it's fresh
-                        assignment = get_card_assignment(conn, card_id)
                     else:
                         print(f"[TWILIO_INBOUND] ⚠️ Failed to auto-assign card {card_id} to {rep_user_id}", flush=True)
-                else:
-                    print(f"[TWILIO_INBOUND] 🛑 SAFETY: Card {card_id} is not assigned and no rep_user_id available - skipping auto-response (inbound will still be stored)", flush=True)
+                elif conversation_by_phone:
+                    # Policy A: owner blast (rep_user_id=None) uses global Markov — no assignment row needed
+                    card_assigned = True
+                    print(
+                        f"[TWILIO_INBOUND] ✅ Policy A: Owner-owned conversation "
+                        f"(rep_user_id=None) — auto-reply allowed without card_assignments",
+                        flush=True,
+                    )
+                elif is_test_number or force_send:
+                    card_assigned = True
+                    print(f"[TWILIO_INBOUND] ✅ Test/force_send override — auto-reply allowed", flush=True)
+        elif conversation_by_phone or is_test_number:
+            card_assigned = True
         
-        # Skip reply generation if bot loop detected OR card is unassigned (but still process/store inbound for leads)
+        # Skip reply generation if bot loop detected OR rep-owned card still unassigned
         if skip_auto_reply:
             logger.error(f"[REPLY_BLOCKED] Reason=bot_loop_prevention skip_auto_reply=True")
             print(f"[TWILIO_INBOUND] 🛑 Skipping reply generation due to bot loop prevention (inbound will still be stored)", flush=True)
             reply_text = None
-        elif not card_assigned and card_id:
-            # Card is still unassigned after auto-assignment attempt
-            # This means either:
-            # 1. No rep_user_id was available (conversation has no owner)
-            # 2. Auto-assignment failed
-            logger.error(f"[REPLY_BLOCKED] Reason=card_unassigned card_id={card_id}")
-            print(f"[TWILIO_INBOUND] 🛑 Skipping reply generation - card is unassigned (inbound will still be stored)", flush=True)
-            print(f"[TWILIO_INBOUND]   Reason: Card {card_id} has no assignment and no rep_user_id to assign to", flush=True)
+        elif not card_assigned and card_id and rep_user_id:
+            logger.error(f"[REPLY_BLOCKED] Reason=card_unassigned card_id={card_id} rep_user_id={rep_user_id}")
+            print(f"[TWILIO_INBOUND] 🛑 Skipping reply generation - rep-owned card unassigned", flush=True)
             reply_text = None
         elif result.get("next_state"):
             next_state = result["next_state"]
@@ -2050,57 +2071,25 @@ async def twilio_inbound(request: Request):
             else:
                 print(f"[TWILIO_INBOUND] ✅ Reply text is valid (not 'OK')", flush=True)
         
-        # 🔧 FIX: Campaign scoping and test overrides
-        # Extract campaign_id from card metadata (if present)
-        # Campaign ID can be inferred from vertical (frat vs faith) or explicitly set
+        # Campaign scoping (test/force_send already detected above)
         campaign_id = None
-        force_send = False
-        is_test_number = False
-        
         if card and card.get("card_data"):
             card_data = card["card_data"]
             metadata = card_data.get("metadata") or {}
-            
-            # Try explicit campaign_id first
             campaign_id = metadata.get("campaign_id") or card_data.get("campaign_id")
-            
-            # If no explicit campaign_id, infer from vertical/role
             if not campaign_id:
-                # Infer campaign from card data
                 if card_data.get("fraternity"):
                     campaign_id = "frat_rt4orgs"
                 elif card_data.get("faith_group"):
                     campaign_id = "faith_rt4orgs"
                 elif card_data.get("role") == "Office":
-                    # Office role suggests faith vertical
                     campaign_id = "faith_rt4orgs"
                 else:
-                    # Default campaign for unknown verticals
                     campaign_id = "default_rt4orgs"
-            
-            force_send = metadata.get("force_send", False) or card_data.get("force_send", False)
-            
-            # Auto-detect test numbers (founder/test numbers)
-            # Check if this is a known test number
-            test_numbers = [
-                os.getenv("TWILIO_PHONE_NUMBER", ""),  # System phone
-                "+19843695080",  # Alan's test number (from logs)
-                "+19194436288",  # System phone from logs
-            ]
-            # Also check if card name contains "test" or "Test"
-            card_name = card_data.get("name", "").lower()
-            is_test_number = (
-                normalized_phone in test_numbers or
-                "test" in card_name or
-                force_send
-            )
-            
             print(f"[TWILIO_INBOUND] 🔍 Campaign & Test Detection:", flush=True)
-            print(f"[TWILIO_INBOUND]   campaign_id: {campaign_id} (inferred from card data)", flush=True)
+            print(f"[TWILIO_INBOUND]   campaign_id: {campaign_id}", flush=True)
             print(f"[TWILIO_INBOUND]   force_send: {force_send}", flush=True)
             print(f"[TWILIO_INBOUND]   is_test_number: {is_test_number}", flush=True)
-            if is_test_number:
-                print(f"[TWILIO_INBOUND]   ✅ TEST NUMBER DETECTED - bypassing all guards", flush=True)
         
         # 🔧 FIX: Check for duplicate outbound suppression (environment-scoped)
         # Only suppress if same environment_id and same state, and not a test number
