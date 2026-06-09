@@ -1000,6 +1000,74 @@ def twilio_empty_ack() -> Response:
     )
 
 
+def _phone_lookup_variants(from_raw: str, normalized_phone: str) -> List[str]:
+    """Build deduped phone variants for conversation/card lookup."""
+    variants = [
+        normalized_phone,
+        from_raw,
+        from_raw.lstrip("+") if from_raw else "",
+        normalized_phone.lstrip("+") if normalized_phone else "",
+    ]
+    if normalized_phone and not normalized_phone.startswith("+") and len(normalized_phone) >= 10:
+        variants.append("+" + normalized_phone)
+    seen: set[str] = set()
+    ordered: List[str] = []
+    for v in variants:
+        if v and v not in seen:
+            seen.add(v)
+            ordered.append(v)
+    return ordered
+
+
+def find_conversation_for_inbound(conn, from_raw: str, normalized_phone: str):
+    """
+    Find the most recent conversation row for an inbound phone.
+    Tries multiple phone formats before giving up.
+    """
+    variants = _phone_lookup_variants(from_raw, normalized_phone)
+    for phone_variant in variants:
+        with conn.cursor() as cur:
+            try:
+                cur.execute("""
+                    SELECT environment_id, rep_user_id, card_id, state,
+                           last_outbound_source, last_outbound_at, updated_at
+                    FROM conversations
+                    WHERE phone = %s
+                    ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC
+                    LIMIT 1
+                """, (phone_variant,))
+                row = cur.fetchone()
+                if row:
+                    logger.error(
+                        f"[CONVERSATION_LOOKUP] ✅ matched phone_variant={phone_variant!r} "
+                        f"env={row[0]} card_id={row[2]} state={row[3]}"
+                    )
+                    print(
+                        f"[CONVERSATION_LOOKUP] ✅ matched phone_variant={phone_variant!r} "
+                        f"env={row[0]} state={row[3]}",
+                        flush=True,
+                    )
+                    return row, phone_variant
+            except psycopg2.ProgrammingError:
+                cur.execute("""
+                    SELECT NULL as environment_id, rep_user_id, card_id, state,
+                           NULL as last_outbound_source, last_outbound_at, updated_at
+                    FROM conversations
+                    WHERE phone = %s
+                    ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC
+                    LIMIT 1
+                """, (phone_variant,))
+                row = cur.fetchone()
+                if row:
+                    return row, phone_variant
+    logger.error(
+        f"[CONVERSATION_LOOKUP] ❌ no match for variants={variants} "
+        f"from_raw={from_raw!r} normalized={normalized_phone!r}"
+    )
+    print(f"[CONVERSATION_LOOKUP] ❌ no match for variants={variants}", flush=True)
+    return None, None
+
+
 def resolve_rep_user_id_for_inbound(conn, *, environment_id: str, phone: str, card_id: str | None, routed_rep_id: str | None):
     """
     Resolves rep_user_id for inbound messages with repair capability.
@@ -1153,15 +1221,6 @@ async def twilio_inbound(request: Request):
     _logger.error("🔥🔥🔥 TWILIO INBOUND WEBHOOK HIT 🔥🔥🔥")
     logger.error("🔥🔥🔥 TWILIO INBOUND WEBHOOK HIT 🔥🔥🔥")
     
-    # CRITICAL: Log raw body FIRST to catch requests even if form parsing fails
-    try:
-        raw_body = await request.body()
-        print("=" * 60, flush=True)
-        print("[TWILIO_INBOUND] RAW INBOUND BODY:", raw_body.decode('utf-8', errors='replace'), flush=True)
-        print("=" * 60, flush=True)
-    except Exception as e:
-        print(f"[TWILIO_INBOUND] ERROR reading raw body: {e}", flush=True)
-    
     print("[TWILIO_INBOUND] Webhook hit", flush=True)
     
     # Check if webhook is enabled
@@ -1175,6 +1234,9 @@ async def twilio_inbound(request: Request):
         payload_dict = dict(payload)
         logger.error(f"📦 INBOUND RAW FORM DATA: {payload_dict}")
         print(f"📦 INBOUND RAW FORM DATA: {payload_dict}", flush=True)
+        print("=" * 60, flush=True)
+        print("[TWILIO_INBOUND] RAW INBOUND BODY (from form):", payload_dict, flush=True)
+        print("=" * 60, flush=True)
     except Exception as e:
         logger.error(f"📦 INBOUND RAW FORM PARSE ERROR: {e}")
         print(f"[TWILIO_INBOUND] ERROR parsing form data: {e}", flush=True)
@@ -1327,49 +1389,30 @@ async def twilio_inbound(request: Request):
         logger.error(f"[INVARIANT] [CONVERSATION_LOOKUP] Looking for conversation: phone={normalized_phone} (original={From})")
         print(f"[INVARIANT] [CONVERSATION_LOOKUP] phone={normalized_phone} (original={From})", flush=True)
         conversation_by_phone = None
+        matched_phone_key = None
         env_id_from_convo = None
         rep_from_convo = None
         card_id_from_convo = None
         state_from_convo = None
-        
-        with conn.cursor() as cur:
-            try:
-                # 🔥 CRITICAL FIX: Order by last_outbound_at DESC to find conversation with most recent outbound
-                # This ensures inbound replies attach to the conversation that sent the most recent outbound message
-                # Priority: 1) Most recent outbound, 2) Then by updated_at for conversations without outbound timestamps
-                cur.execute("""
-                    SELECT environment_id, rep_user_id, card_id, state, last_outbound_source, last_outbound_at, updated_at
-                    FROM conversations
-                    WHERE phone = %s
-                    ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC
-                    LIMIT 1
-                """, (normalized_phone,))
-                conversation_by_phone = cur.fetchone()
-                # 🔥 INVARIANT VERIFICATION: Log lookup result
-                if conversation_by_phone:
-                    logger.error(f"[INVARIANT] [CONVERSATION_LOOKUP] ✅ FOUND: env={conversation_by_phone[0]} card_id={conversation_by_phone[2]} state={conversation_by_phone[3]}")
-                    print(f"[INVARIANT] [CONVERSATION_LOOKUP] ✅ FOUND conversation", flush=True)
-                else:
-                    logger.error(f"[INVARIANT] [CONVERSATION_LOOKUP] ❌ NOT FOUND: No conversation exists for phone={normalized_phone}")
-                    print(f"[INVARIANT] [CONVERSATION_LOOKUP] ❌ NOT FOUND - checking all conversations...", flush=True)
-                    # Debug: Show all conversations with similar phone numbers (ordered by last_outbound_at for consistency)
-                    cur.execute("SELECT phone, card_id, state, environment_id FROM conversations ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC LIMIT 10")
-                    all_convs = cur.fetchall()
-                    logger.error(f"[INVARIANT] [CONVERSATION_LOOKUP] Recent conversations: {all_convs}")
-                    print(f"[INVARIANT] [CONVERSATION_LOOKUP] Recent conversations in DB:", flush=True)
-                    for conv in all_convs:
-                        print(f"  phone={conv[0]} card_id={conv[1]} state={conv[2]} env={conv[3]}", flush=True)
-            except psycopg2.ProgrammingError:
-                # Fallback if environment_id column doesn't exist
-                # Still use last_outbound_at for proper conversation resolution
-                cur.execute("""
-                    SELECT NULL as environment_id, rep_user_id, card_id, state, NULL as last_outbound_source, last_outbound_at, updated_at
-                    FROM conversations
-                    WHERE phone = %s
-                    ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC
-                    LIMIT 1
-                """, (normalized_phone,))
-                conversation_by_phone = cur.fetchone()
+
+        conversation_by_phone, matched_phone_key = find_conversation_for_inbound(conn, From, normalized_phone)
+        if conversation_by_phone:
+            logger.error(
+                f"[INVARIANT] [CONVERSATION_LOOKUP] ✅ FOUND: env={conversation_by_phone[0]} "
+                f"card_id={conversation_by_phone[2]} state={conversation_by_phone[3]} "
+                f"matched_key={matched_phone_key!r}"
+            )
+            print(f"[INVARIANT] [CONVERSATION_LOOKUP] ✅ FOUND conversation (key={matched_phone_key!r})", flush=True)
+        else:
+            logger.error(f"[INVARIANT] [CONVERSATION_LOOKUP] ❌ NOT FOUND: phone={normalized_phone}")
+            print(f"[INVARIANT] [CONVERSATION_LOOKUP] ❌ NOT FOUND - recent conversations:", flush=True)
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT phone, card_id, state, environment_id FROM conversations "
+                    "ORDER BY last_outbound_at DESC NULLS LAST, updated_at DESC LIMIT 10"
+                )
+                for conv in cur.fetchall():
+                    print(f"  phone={conv[0]} card_id={conv[1]} state={conv[2]} env={conv[3]}", flush=True)
         
         # 🔧 FIX #1: If conversation exists → its environment is authoritative (NEVER route)
         # Rule: If a conversation exists → its environment is authoritative. Routing is only allowed when NO conversation exists.
@@ -1512,42 +1555,32 @@ async def twilio_inbound(request: Request):
             card_id = effective_card_id
             print(f"[TWILIO_INBOUND] ✅ Updated card_id from helper: {card_id}", flush=True)
         
-        # 🔧 FIX #2: Use state from conversation_by_phone if available (don't mutate before Markov)
-        # Rule: Read current_state from conversation, use it for Markov, THEN update after Markov selection
-        routing_mode = 'ai'  # Default to AI
-        conversation_state = state_from_convo  # Use state from conversation_by_phone if available
+        # Read routing_mode + state from DB (Policy A still auto-responds when routing_mode=ai)
+        routing_mode = 'ai'
+        conversation_state = state_from_convo
         conversation_exists = conversation_by_phone is not None
-        
-        # If we didn't get state from conversation_by_phone, query it
-        if conversation_state is None:
-            with conn.cursor() as cur:
-                try:
-                    cur.execute("""
-                        SELECT routing_mode, state 
-                        FROM conversations 
-                        WHERE phone = %s AND environment_id = %s
-                        LIMIT 1
-                    """, (normalized_phone, environment_id))
-                    row = cur.fetchone()
-                    if row:
-                        conversation_exists = True
-                        routing_mode = row[0] or 'ai'
-                        conversation_state = row[1]
-                        print(f"[TWILIO_INBOUND] ✅ Conversation found for environment {environment_id}", flush=True)
-                        print(f"[TWILIO_INBOUND]   routing_mode: {routing_mode}", flush=True)
-                        print(f"[TWILIO_INBOUND]   current_state: {conversation_state}", flush=True)
-                    else:
-                        print(f"[TWILIO_INBOUND] ⚠️ No conversation found for environment {environment_id}", flush=True)
-                except psycopg2.ProgrammingError:
-                    # Fallback if environment_id column doesn't exist
-                    cur.execute("""
-                        SELECT routing_mode, state FROM conversations WHERE phone = %s LIMIT 1
-                    """, (normalized_phone,))
-                    row = cur.fetchone()
-                    if row:
-                        conversation_exists = True
-                        routing_mode = row[0] or 'ai'
-                        conversation_state = row[1]
+        lookup_phone = matched_phone_key or normalized_phone
+        with conn.cursor() as cur:
+            try:
+                cur.execute("""
+                    SELECT routing_mode, state
+                    FROM conversations
+                    WHERE phone = %s AND environment_id = %s
+                    LIMIT 1
+                """, (lookup_phone, environment_id))
+                row = cur.fetchone()
+            except psycopg2.ProgrammingError:
+                cur.execute("""
+                    SELECT routing_mode, state FROM conversations WHERE phone = %s LIMIT 1
+                """, (lookup_phone,))
+                row = cur.fetchone()
+            if row:
+                conversation_exists = True
+                routing_mode = row[0] or 'ai'
+                if row[1] is not None:
+                    conversation_state = row[1]
+                print(f"[TWILIO_INBOUND]   routing_mode (from DB): {routing_mode}", flush=True)
+                print(f"[TWILIO_INBOUND]   current_state (from DB): {conversation_state}", flush=True)
         
         # 🔒 HARD GUARD: State must not mutate before Markov
         # If we have state_from_convo, it must match conversation_state
@@ -1589,6 +1622,18 @@ async def twilio_inbound(request: Request):
         # POLICY A: Whoever blasts LAST owns the automation
         # Auto-responses work for the current owner (rep or owner)
         # No special "rep mode" that disables automation - ownership determines responses
+        auto_responses_enabled = routing_mode == "ai"
+        logger.error(
+            f"[AUTO_RESPONSE_GATE] auto_responses_enabled={auto_responses_enabled} routing_mode={routing_mode} "
+            f"rep_user_id={rep_user_id} conversation_state={conversation_state} card_id={card_id} "
+            f"skip_auto_reply={skip_auto_reply} environment_id={environment_id}"
+        )
+        print(
+            f"[AUTO_RESPONSE_GATE] auto_responses_enabled={auto_responses_enabled} routing_mode={routing_mode} "
+            f"rep_user_id={rep_user_id} conversation_state={conversation_state} card_id={card_id} "
+            f"skip_auto_reply={skip_auto_reply}",
+            flush=True,
+        )
         print(f"[TWILIO_INBOUND] 📋 Routing mode: {routing_mode}, Rep user ID: {rep_user_id}", flush=True)
         print(f"[TWILIO_INBOUND] ✅ Policy A: Auto-responses enabled for current owner", flush=True)
         
@@ -1654,6 +1699,16 @@ async def twilio_inbound(request: Request):
         print(f"[TWILIO_INBOUND]   Environment ID: {environment_id}", flush=True)
         print(f"[TWILIO_INBOUND]   Rep user ID: {rep_user_id}", flush=True)
         print(f"[TWILIO_INBOUND]   Card ID: {card_id}", flush=True)
+
+        logger.error(
+            f"[INBOUND_REPLY_ATTEMPT] from={normalized_phone} state={conversation_state} "
+            f"body={Body!r} rep_user_id={rep_user_id} card_id={card_id}"
+        )
+        print(
+            f"[INBOUND_REPLY_ATTEMPT] from={normalized_phone} state={conversation_state} "
+            f"body={Body!r} rep_user_id={rep_user_id}",
+            flush=True,
+        )
         
         # 🔥 CRITICAL INVARIANT: Inbound handler must never return before Markov finishes OR a reply is sent
         # The HTTP "OK" response is NOT the SMS - SMS must be sent explicitly via Twilio REST API
@@ -1664,9 +1719,25 @@ async def twilio_inbound(request: Request):
         print(f"🔥🔥🔥 MARKOV_ENTER inbound text={Body[:100]}", flush=True)
         # 🔥 INVARIANT 3 VERIFICATION: Markov evaluation
         logger.error(f"[INVARIANT] [MARKOV] Context=inbound Current state={conversation_state} Rep={rep_user_id}")
-        result = await inbound_intelligent(event)
+        try:
+            result = await inbound_intelligent(event)
+        except Exception as markov_error:
+            logger.error(f"[INBOUND_REPLY_ATTEMPT] ❌ inbound_intelligent failed: {markov_error}")
+            print(f"[INBOUND_REPLY_ATTEMPT] ❌ inbound_intelligent failed: {markov_error}", flush=True)
+            import traceback
+            print(traceback.format_exc(), flush=True)
+            raise
         response_text = result.get('response_text', '')
         next_state = result.get('next_state')
+        logger.error(
+            f"[INBOUND_REPLY_ATTEMPT] from={normalized_phone} reply_state={result.get('reply_state')} "
+            f"response_len={len(response_text) if response_text else 0} next_state={next_state}"
+        )
+        print(
+            f"[INBOUND_REPLY_ATTEMPT] reply_state={result.get('reply_state')} "
+            f"response_len={len(response_text) if response_text else 0}",
+            flush=True,
+        )
         logger.error(f"✅ MARKOV_EXIT conversation_id={conversation_by_phone[2] if conversation_by_phone else 'N/A'} next_state={next_state} response_length={len(response_text) if response_text else 0}")
         print(f"✅ MARKOV_EXIT next_state={next_state} response_length={len(response_text) if response_text else 0}", flush=True)
         
@@ -4394,7 +4465,11 @@ async def update_markov_responses(
         raise
 
 
-OUTBOUND_ONLY_REPLY_STATES = frozenset({"initial_outreach", "initial_message_sent"})
+OUTBOUND_ONLY_REPLY_STATES = frozenset({
+    "initial_outreach",
+    "initial_message_sent",
+    "awaiting_response",  # blast post-send state — reply uses classified intent category
+})
 
 
 def resolve_reply_state(
