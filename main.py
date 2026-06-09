@@ -950,12 +950,54 @@ async def inbound_intelligent(event: dict):
                     phone,
                 ))
     
+    # Load configured Markov response for the resolved reply state
+    rep_user_id = event.get("rep_user_id")
+    reply_state = resolve_reply_state(
+        result["previous_state"],
+        result["next_state"],
+        result["intent"],
+    )
+    configured_response = None
+    try:
+        configured_response = get_markov_response_with_trace(
+            conn,
+            reply_state,
+            rep_user_id,
+            phone=phone,
+            environment_id=environment_id,
+            context="inbound",
+            allow_empty=True,
+        )
+    except RuntimeError:
+        configured_response = None
+
+    logger.error(
+        f"[INBOUND_DEBUG] inbound_text={inbound_text!r} classified_state={reply_state} "
+        f"loaded_response_text={configured_response!r}"
+    )
+    print(
+        f"[INBOUND_DEBUG] inbound_text={inbound_text!r} classified_state={reply_state} "
+        f"loaded_response_text={configured_response!r}",
+        flush=True,
+    )
+
     return {
         "ok": True,
         "next_state": result["next_state"],
         "previous_state": result["previous_state"],
         "intent": result["intent"],
+        "reply_state": reply_state,
+        "response_text": configured_response,
     }
+
+
+def twilio_empty_ack() -> Response:
+    """Empty TwiML ack — webhook received; SMS must be sent via REST API only."""
+    return Response(
+        content='<?xml version="1.0" encoding="UTF-8"?><Response></Response>',
+        status_code=200,
+        media_type="application/xml",
+    )
 
 
 def resolve_rep_user_id_for_inbound(conn, *, environment_id: str, phone: str, card_id: str | None, routed_rep_id: str | None):
@@ -1137,7 +1179,7 @@ async def twilio_inbound(request: Request):
         logger.error(f"📦 INBOUND RAW FORM PARSE ERROR: {e}")
         print(f"[TWILIO_INBOUND] ERROR parsing form data: {e}", flush=True)
         print(f"[TWILIO_INBOUND] This usually means python-multipart is missing from requirements.txt", flush=True)
-        return PlainTextResponse("OK", status_code=200)
+        return twilio_empty_ack()
 
     # Always log payload for debugging
     print(f"[TWILIO_INBOUND] Payload: {payload_dict}")
@@ -1431,7 +1473,7 @@ async def twilio_inbound(request: Request):
             # Return early - do not process inbound without conversation anchor
             print(f"[TWILIO_INBOUND] ❌ Inbound message from {From} (Body: '{Body}') - NO CONVERSATION FOUND", flush=True)
             print(f"[TWILIO_INBOUND] ❌ This message will NOT be processed - conversation anchor missing", flush=True)
-            return PlainTextResponse("No conversation found - message not processed", status_code=200)
+            return twilio_empty_ack()
         
         # 🔒 CRITICAL: Log environment_id source and assert conversation authority
         logger.error(f"[INBOUND_ENV] using environment_id={environment_id} source={env_source} phone={normalized_phone}")
@@ -1566,6 +1608,33 @@ async def twilio_inbound(request: Request):
         if not intent:
             print(f"[TWILIO_INBOUND] ⚠️ WARNING: Intent classifier returned empty dict - no category detected", flush=True)
         print("=" * 80, flush=True)
+
+        # Re-read rep_user_id from DB before Markov (ensures latest owner after blast handoff)
+        with conn.cursor() as verify_cur:
+            try:
+                verify_cur.execute("""
+                    SELECT rep_user_id FROM conversations
+                    WHERE phone = %s AND environment_id = %s
+                    LIMIT 1
+                """, (normalized_phone, environment_id))
+            except psycopg2.ProgrammingError:
+                verify_cur.execute("""
+                    SELECT rep_user_id FROM conversations WHERE phone = %s LIMIT 1
+                """, (normalized_phone,))
+            verify_row = verify_cur.fetchone()
+            if verify_row and verify_row[0]:
+                rep_user_id = verify_row[0]
+        if not rep_user_id and card_id:
+            with conn.cursor() as assign_cur:
+                assign_cur.execute("""
+                    SELECT user_id FROM card_assignments
+                    WHERE card_id = %s
+                    ORDER BY assigned_at DESC
+                    LIMIT 1
+                """, (card_id,))
+                assign_row = assign_cur.fetchone()
+                if assign_row and assign_row[0]:
+                    rep_user_id = assign_row[0]
         
         # Prepare event payload for inbound_intelligent
         # Include environment_id and conversation state for proper scoping
@@ -1768,123 +1837,20 @@ async def twilio_inbound(request: Request):
             print(f"[TWILIO_INBOUND]   Next state: {next_state}", flush=True)
             print(f"[TWILIO_INBOUND]   Transition: {previous_state} → {next_state}", flush=True)
             print("=" * 80, flush=True)
-            
-            # CRITICAL: Get rep-specific Markov response text
-            # - NLP logic (state transitions) is SHARED across all reps (same conversation tree)
-            # - Response TEXT is REP-SPECIFIC (each rep can customize their pitch/responses)
-            # - If rep_user_id is set, uses that rep's responses; otherwise uses global responses
-            # - If multiple reps messaged, rep_user_id reflects the LAST rep to message (conflict resolution)
-            
-            # 🔥 CRITICAL: Re-read rep_user_id from database RIGHT BEFORE loading Markov responses
-            # This ensures we use the absolute latest value after any ownership changes from blasts
-            # This handles graceful transitions when different reps contact the same number
-            # CRITICAL: Must scope to environment_id
-            print(f"[TWILIO_INBOUND] 🔄 Re-reading conversation rep_user_id from DB (for Markov lookup)...", flush=True)
-            with conn.cursor() as verify_cur:
-                try:
-                    verify_cur.execute("""
-                        SELECT rep_user_id FROM conversations 
-                        WHERE phone = %s AND environment_id = %s
-                        LIMIT 1
-                    """, (normalized_phone, environment_id))
-                except psycopg2.ProgrammingError:
-                    # Fallback if environment_id column doesn't exist
-                    verify_cur.execute("""
-                        SELECT rep_user_id FROM conversations WHERE phone = %s LIMIT 1
-                    """, (normalized_phone,))
-                verify_row = verify_cur.fetchone()
-                if verify_row:
-                    latest_rep_user_id = verify_row[0]
-                    if latest_rep_user_id != rep_user_id:
-                        print(f"[TWILIO_INBOUND] ⚠️ rep_user_id changed! Old: {rep_user_id}, New: {latest_rep_user_id}", flush=True)
-                        print(f"[TWILIO_INBOUND] ✅ Using latest rep_user_id from DB: {latest_rep_user_id}", flush=True)
-                        rep_user_id = latest_rep_user_id
-                    else:
-                        print(f"[TWILIO_INBOUND] ✅ rep_user_id unchanged: {rep_user_id}", flush=True)
-                else:
-                    print(f"[TWILIO_INBOUND] ⚠️ No conversation found in DB for re-read, using current rep_user_id: {rep_user_id}", flush=True)
-            
-            print("=" * 80, flush=True)
-            print(f"[TWILIO_INBOUND] 🔍 MARKOV RESPONSE LOOKUP", flush=True)
-            print("=" * 80, flush=True)
-            
-            # 🔥 CRITICAL FIX: For inbound, use current state for reply, not transitioned state
-            # State transitions are for tracking, not reply selection
-            # Inbound auto-reply must use the response for the current detected state, not the transitioned state
-            reply_state = previous_state  # Use current detected state for reply lookup
-            
-            # Add safety guard for outbound-only states
-            OUTBOUND_ONLY_STATES = {"initial_outreach"}
-            if reply_state in OUTBOUND_ONLY_STATES:
-                # If previous_state is outbound-only, we can't use it for inbound reply lookup
-                # Use next_state instead (the state we're transitioning TO)
-                logger.info(f"[MARKOV] reply_state is outbound-only: {reply_state}, using next_state for reply: {next_state}")
-                print(f"[TWILIO_INBOUND] ⚠️ reply_state is outbound-only: {reply_state}, using next_state for reply: {next_state}", flush=True)
-                reply_state = next_state  # Use next_state since previous_state is outbound-only
-            
-            # Log the distinction between reply state and tracking state
-            logger.info(f"[MARKOV_REPLY_SELECTION] reply_state={reply_state} tracking_state={next_state}")
-            print(f"[MARKOV_REPLY_SELECTION] reply_state={reply_state} tracking_state={next_state}", flush=True)
-            print(f"[TWILIO_INBOUND]   reply_state (for lookup): '{reply_state}'", flush=True)
-            print(f"[TWILIO_INBOUND]   tracking_state (for DB): '{next_state}'", flush=True)
-            print(f"[TWILIO_INBOUND]   rep_user_id (before final check): {rep_user_id}", flush=True)
-            print(f"[TWILIO_INBOUND]   phone: {normalized_phone}", flush=True)
-            print(f"[TWILIO_INBOUND]   routing_mode: {routing_mode}", flush=True)
-            
-            # Step 4: Final safety check before Markov lookup
-            # One last cheap lookup to avoid accidental global responses
-            if not rep_user_id and card_id:
-                cur = conn.cursor()
-                cur.execute("""
-                    SELECT user_id as rep_user_id
-                    FROM card_assignments
-                    WHERE card_id = %s
-                    ORDER BY assigned_at DESC
-                    LIMIT 1
-                """, (card_id,))
-                row = cur.fetchone()
-                if row and row[0]:
-                    rep_user_id = row[0]
-                    logger.warning(f"[MARKOV] rep_user_id repaired at final check via assignment: {rep_user_id} card_id={card_id}")
-                    print(f"[TWILIO_INBOUND] ⚠️ [MARKOV] rep_user_id repaired at final check: {rep_user_id} (card_id={card_id})", flush=True)
-                else:
-                    logger.warning(f"[MARKOV] No rep_user_id found; using global responses. card_id={card_id}")
-                    print(f"[TWILIO_INBOUND] ⚠️ [MARKOV] No rep_user_id found; will use global responses (card_id={card_id})", flush=True)
-            
-            print(f"[TWILIO_INBOUND]   rep_user_id (final): {rep_user_id}", flush=True)
-            print(f"[TWILIO_INBOUND]   Querying markov_responses table for reply_state='{reply_state}'...", flush=True)
-            
-            # Use trace wrapper for comprehensive logging (inbound context - fail loud if empty)
-            # 🔥 CRITICAL: Use reply_state (previous_state/current detected state) for reply lookup, not next_state
-            configured_response = get_markov_response_with_trace(
-                conn, 
-                reply_state,  # Changed from next_state to reply_state (previous_state)
-                rep_user_id, 
-                phone=normalized_phone, 
-                environment_id=environment_id,
-                context="inbound",
-                allow_empty=False  # Fail loud for inbound if graph is empty
+
+            # Response loaded by inbound_intelligent from markov_responses (not webhook ack)
+            reply_state = result.get("reply_state") or resolve_reply_state(previous_state, next_state, result.get("intent", {}))
+            configured_response = result.get("response_text")
+            logger.info(
+                f"[MARKOV_REPLY_SELECTION] reply_state={reply_state} tracking_state={next_state} "
+                f"rep_user_id={rep_user_id} response_loaded={bool(configured_response)}"
             )
-            logger.info(f"[MARKOV] lookup reply_state={reply_state} tracking_state={next_state} rep_user_id={rep_user_id} rep_specific_found={bool(configured_response)}")
-            print("=" * 80, flush=True)
-            if configured_response:
-                print("=" * 80, flush=True)
-                print(f"[TWILIO_INBOUND] ✅ RESPONSE FOUND", flush=True)
-                print("=" * 80, flush=True)
-                print(f"[TWILIO_INBOUND]   Response length: {len(configured_response)} chars", flush=True)
-                print(f"[TWILIO_INBOUND]   Response preview: {configured_response[:100]}...", flush=True)
-                print(f"[TWILIO_INBOUND]   Full response: {configured_response}", flush=True)
-                print("=" * 80, flush=True)
-            else:
-                print("=" * 80, flush=True)
-                print(f"[TWILIO_INBOUND] ⚠️ NO RESPONSE FOUND", flush=True)
-                print("=" * 80, flush=True)
-                print(f"[TWILIO_INBOUND]   Reply State: '{reply_state}' (used for lookup)", flush=True)
-                print(f"[TWILIO_INBOUND]   Tracking State: '{next_state}' (used for DB update)", flush=True)
-                print(f"[TWILIO_INBOUND]   Rep user ID: {rep_user_id}", flush=True)
-                print(f"[TWILIO_INBOUND]   💡 Suggestion: Rep should configure a response for reply_state '{reply_state}', or owner should set a global default", flush=True)
-                print("=" * 80, flush=True)
-            
+            print(
+                f"[MARKOV_REPLY_SELECTION] reply_state={reply_state} tracking_state={next_state} "
+                f"loaded_response_text={configured_response!r}",
+                flush=True,
+            )
+
             if configured_response:
                 print(f"[TWILIO_INBOUND] ✅ Configured response found, processing...", flush=True)
                 print(f"[TWILIO_INBOUND]   Original response: {configured_response}", flush=True)
@@ -2178,6 +2144,16 @@ async def twilio_inbound(request: Request):
         print(f"[TWILIO_INBOUND]   WILL ACTUALLY SEND: {will_actually_send}", flush=True)
         print("=" * 80, flush=True)
         
+        logger.error(
+            f"[INBOUND_DEBUG] inbound_text={Body!r} classified_state={result.get('reply_state')} "
+            f"loaded_response_text={result.get('response_text')!r} twilio_outbound_body={reply_text!r}"
+        )
+        print(
+            f"[INBOUND_DEBUG] inbound_text={Body!r} classified_state={result.get('reply_state')} "
+            f"loaded_response_text={result.get('response_text')!r} twilio_outbound_body={reply_text!r}",
+            flush=True,
+        )
+
         if reply_text and will_actually_send:
             print("=" * 80, flush=True)
             print(f"[TWILIO_INBOUND] 🚀 SENDING REPLY VIA TWILIO", flush=True)
@@ -2314,6 +2290,10 @@ async def twilio_inbound(request: Request):
                             state=next_state,
                             twilio_status=msg.status
                         )
+                        logger.error(
+                            f"[INBOUND_DEBUG] stored_outbound_body={reply_text!r} sid={msg.sid}"
+                        )
+                        print(f"[INBOUND_DEBUG] stored_outbound_body={reply_text!r} sid={msg.sid}", flush=True)
                         
                         # 🔧 FIX: Update conversation state to next_state (not always initial_outreach)
                         # This ensures proper state tracking and prevents reusing initial_outreach for all messages
@@ -2408,16 +2388,14 @@ async def twilio_inbound(request: Request):
         print(f"[INBOUND_COMPLETE] reply_sent={'YES' if reply_text and 'will_actually_send' in locals() and will_actually_send else 'NO'}", flush=True)
         print(f"[TWILIO_INBOUND] Success: {result}")
         
-        # 🔥 INVARIANT: Only return OK after all processing completes
-        # This return tells Twilio we received the webhook - it does NOT send an SMS
-        return PlainTextResponse("OK", status_code=200)
+        # Empty TwiML ack only — never use plain "OK" (Twilio must not treat ack as SMS body)
+        return twilio_empty_ack()
     except Exception as e:
-        # Log error but return ok to Twilio (prevents retries on transient errors)
-        # In production, you might want to log this to a monitoring service
+        # Log error but ack webhook (prevents retries on transient errors)
         import traceback
         print(f"[TWILIO_INBOUND] ERROR processing webhook: {e}")
         print(f"[TWILIO_INBOUND] Traceback: {traceback.format_exc()}")
-        return PlainTextResponse("OK", status_code=200)
+        return twilio_empty_ack()
 
 
 # ============================================================================
@@ -4416,18 +4394,60 @@ async def update_markov_responses(
         raise
 
 
+OUTBOUND_ONLY_REPLY_STATES = frozenset({"initial_outreach", "initial_message_sent"})
+
+
+def resolve_reply_state(
+    previous_state: str | None,
+    next_state: str | None,
+    intent: Dict[str, Any],
+) -> str:
+    """
+    Pick the Markov state key used to load inbound auto-reply text.
+    Responses are configured at category level (interest, pricing, etc.), not substates.
+    """
+    previous_state = previous_state or ROOT_STATE
+    next_state = next_state or previous_state
+    category = intent.get("category")
+
+    if previous_state in OUTBOUND_ONLY_REPLY_STATES:
+        return category or next_state
+
+    if category and next_state != category:
+        return category
+
+    return previous_state
+
+
 def classify_intent_simple(text: str) -> Dict[str, Any]:
     """
     Simple keyword-based intent classifier.
     Returns intent dict with 'category' and/or 'subcategory' keys.
     """
+    import re
+
     if not text:
         return {}
     
     text_lower = text.lower().strip()
-    
+
+    def has_word(word: str) -> bool:
+        return bool(re.search(rf"\b{re.escape(word)}\b", text_lower))
+
+    # Objections first — avoid "not interested" matching interest heuristics
+    if (
+        "not interested" in text_lower
+        or has_word("no")
+        or any(word in text_lower for word in ["don't", "can't", "won't", "too expensive"])
+    ):
+        return {"category": "objection"}
+
     # Interest indicators
-    if any(word in text_lower for word in ["interested", "yes", "sounds good", "tell me more", "i want", "i need"]):
+    if (
+        has_word("yes")
+        or has_word("interested")
+        or any(phrase in text_lower for phrase in ["sounds good", "tell me more", "i want", "i need"])
+    ):
         return {"category": "interest", "subcategory": "light_interest"}
     
     # Confused interest - user is confused but maybe interested
@@ -4441,10 +4461,6 @@ def classify_intent_simple(text: str) -> Dict[str, Any]:
     # Questions
     if any(word in text_lower for word in ["what", "how", "when", "where", "why", "?", "question"]):
         return {"category": "question"}
-    
-    # Objections
-    if any(word in text_lower for word in ["no", "not interested", "don't", "can't", "won't", "too expensive"]):
-        return {"category": "objection"}
     
     # Demo requests
     if any(word in text_lower for word in ["example", "sample", "demo", "show me", "preview"]):
