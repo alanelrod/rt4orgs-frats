@@ -134,9 +134,11 @@ def classify_card_deterministic(card: Dict[str, Any], respect_existing: bool = T
             elif sector in RT4ORGS_SECTORS:
                 return ("org", sector)
     
-    # PRECEDENCE 3: Explicit biz/org field
-    if "biz" in card and card.get("biz"):
-        # If biz is set but no sector, try to determine sector from name
+    # PRECEDENCE 3: Explicit biz/org field (actual names — skip legacy type literals)
+    biz_val = str(card.get("biz", "")).strip()
+    org_val = str(card.get("org", "")).strip()
+    if biz_val and biz_val not in ("org", "biz"):
+        # If biz name is set but no sector, try to determine sector from name
         if any(kw in combined_text for kw in ["apartment", "housing", "residential", "leasing"]):
             return ("biz", "Housing")
         elif any(kw in combined_text for kw in ["gym", "fitness", "sportsplex", "athletic", "workout", "training"]):
@@ -146,8 +148,8 @@ def classify_card_deterministic(card: Dict[str, Any], respect_existing: bool = T
         else:
             return ("biz", "Fitness")  # Default biz sector
     
-    if "org" in card and card.get("org"):
-        # If org is set but no sector, try to determine from name
+    if org_val and org_val not in ("org", "biz"):
+        # If org name is set but no sector, try to determine from name
         if any(kw in combined_text for kw in ["faith", "church", "religious", "ministry", "campus", "christian", "catholic", "baptist"]):
             return ("org", "Faith-Based")
         elif any(kw in combined_text for kw in ["athletic", "sports", "club", "league", "team"]):
@@ -472,78 +474,79 @@ def generate_pitch(card: Dict[str, Any], vertical: Optional[str] = None,
     return pitch
 
 
+CARD_DATA_ALLOWED_FIELDS = frozenset({
+    "ig", "org", "biz", "sector", "name", "univ", "email", "phone",
+})
+
+
+def _first_nonempty_str(card: Dict[str, Any], *keys: str, skip_literals: Optional[set] = None) -> str:
+    """Return first non-empty string value from card keys."""
+    skip = skip_literals or set()
+    for key in keys:
+        val = card.get(key)
+        if val is None:
+            continue
+        s = str(val).strip()
+        if s and s not in skip:
+            return s
+    return ""
+
+
 def generate_card_id(card: Dict[str, Any]) -> str:
     """Auto-generate card ID if missing."""
     card_type = card.get("type", "person")
     name = card.get("name", "unknown")
-    
-    # Check for org_name first (preserved org name), then fall back to org field
-    # org_name contains the actual org name (e.g., "Sigma Alpha Epsilon")
-    # org field might contain the type ("org" or "biz") or legacy org name
-    org = card.get("org_name", "")
-    if not org:
-        org = card.get("org", "")
-        # Skip if org is just the type indicator ("org" or "biz")
-        if org in ["org", "biz"]:
-            org = ""
-    
+    org = card.get("org") or card.get("biz") or ""
+    if org in ("org", "biz"):
+        org = ""
     parts = [card_type, name]
     if org:
         parts.append(org)
-    
     return "_".join(slugify(part) for part in parts if part)
+
+
+def validate_card_data(card_data: Dict[str, Any]) -> tuple[bool, Optional[str]]:
+    """
+    Validate normalized card_data — only the 7 allowed contact fields.
+    Runs after normalize_card(); must not include id, type, or org_name.
+    """
+    invalid_fields = [f for f in card_data if f not in CARD_DATA_ALLOWED_FIELDS]
+    if invalid_fields:
+        return False, (
+            f"Card contains invalid fields: {', '.join(invalid_fields)}. "
+            f"Allowed fields are: {', '.join(sorted(CARD_DATA_ALLOWED_FIELDS))}"
+        )
+    if card_data.get("org") in ("org", "biz"):
+        return False, "org must be the organization name, not the literal 'org' type marker"
+    if card_data.get("biz") in ("org", "biz"):
+        return False, "biz must be the business name, not the literal 'biz' type marker"
+    sector = card_data.get("sector")
+    if sector and sector not in ALL_VALID_SECTORS:
+        return False, f"Invalid sector: {sector}. Must be one of: {', '.join(sorted(ALL_VALID_SECTORS))}"
+    if not card_data.get("name"):
+        return False, "Missing required field: name"
+    return True, None
 
 
 def validate_card_schema(card: Dict[str, Any]) -> tuple[bool, Optional[str]]:
     """
-    Validate card schema - allows 7 standard fields: ig, biz/org, sector, name, univ, email, phone
-    Also accepts legacy fields during migration (role, chapter, fraternity, metadata, tags, insta, other_social, etc.)
-    Returns (is_valid, error_message).
+    Validate a full card record (system fields + card_data).
+    For person cards, card_data is validated via validate_card_data first.
     """
     card_type = card.get("type")
-    
     if not card_type:
         return False, "Missing required field: type"
-    
     if card_type not in ["person", "fraternity", "team", "business"]:
         return False, f"Invalid type: {card_type}. Must be one of: person, fraternity, team, business"
-    
-    # Standard 7 fields that are allowed
-    standard_fields = {"ig", "biz", "org", "sector", "name", "univ", "email", "phone"}
-    # Legacy fields that are accepted but will be normalized (for migration compatibility)
-    legacy_fields = {
-        "role", "tags", "chapter", "fraternity", "metadata", "insta", "other_social",
-        "university", "school", "organization", "organization_name", "group", "team",
-        "instagram", "phone_number", "contact_name", "faith_group", "program", "department"
-    }
-    # System fields that are allowed (not part of card_data)
-    system_fields = {"id", "type", "sales_state", "owner", "vertical"}
-    # Entity-specific fields
-    entity_fields = {"members", "contacts"}
-    
-    # Check that only standard fields, legacy fields, system fields, and entity fields are present
-    invalid_fields = []
-    for field in card.keys():
-        if field not in standard_fields and field not in legacy_fields and field not in system_fields and field not in entity_fields:
-            invalid_fields.append(field)
-    
-    if invalid_fields:
-        return False, f"Card contains invalid fields: {', '.join(invalid_fields)}. Standard fields are: ig, biz/org, sector, name, univ, email, phone"
-    
-    # Validate biz/org field if present (must be "biz" or "org")
-    biz_org = card.get("biz") or card.get("org")
-    if biz_org and biz_org not in ["biz", "org"]:
-        return False, f"Invalid biz/org value: {biz_org}. Must be 'biz' or 'org'"
-    
-    # Validate sector if present (must be one of the valid sectors)
-    sector = card.get("sector")
-    if sector and sector not in ALL_VALID_SECTORS:
-        return False, f"Invalid sector: {sector}. Must be one of: {', '.join(sorted(ALL_VALID_SECTORS))}"
-    
-    # All fields are optional (can be empty strings), but validate that name exists for person cards
+
+    card_data = {k: v for k, v in card.items()
+                 if k not in ("id", "type", "sales_state", "owner", "vertical", "members", "contacts")}
+    is_valid, error = validate_card_data(card_data)
+    if not is_valid:
+        return False, error
+
     if card_type == "person":
-        if "name" not in card:
-            return False, "Person card missing required field: name"
+        return True, None
     
     # For entity types, validate structure
     elif card_type == "fraternity":
@@ -572,130 +575,40 @@ def validate_card_schema(card: Dict[str, Any]) -> tuple[bool, Optional[str]]:
 
 def normalize_card(card: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Normalize card: ensure id exists, clean up structure, standardize to 7 fields.
-    Returns normalized card dict with fields in order: ig, biz/org, sector, name, univ, email, phone
-    
-    Handles:
-    - Legacy fraternity cards (with insta, fraternity, chapter, role, metadata, etc.)
-    - Legacy faith cards
-    - New scraped cards (with ig, org, name, univ, email, phone)
+    Normalize to the 7 allowed card_data fields only.
+    Does NOT inject id, type, or org_name — those are added at storage time.
     """
-    # System fields that should be preserved
-    system_fields = ["id", "type", "sales_state", "owner", "vertical", "members", "contacts"]
-    
-    normalized = {}
-    
-    # Preserve system fields
-    for sys_field in system_fields:
-        if sys_field in card:
-            normalized[sys_field] = card[sys_field]
-    
-    # Extract ig (field 1) - check multiple sources
-    ig_value = ""
-    if "ig" in card and card["ig"]:
-        ig_value = str(card["ig"]).strip()
-    elif "insta" in card and card["insta"]:
-        ig_value = str(card["insta"]).strip()
-    elif "instagram" in card and card["instagram"]:
-        ig_value = str(card["instagram"]).strip()
-    elif "metadata" in card and isinstance(card["metadata"], dict):
-        metadata = card["metadata"]
-        if "insta" in metadata and metadata["insta"]:
-            ig_value = str(metadata["insta"]).strip()
-    
-    # Extract org name BEFORE classification (needed for ID generation)
-    # This preserves the actual org name (e.g., "Sigma Alpha Epsilon") before we overwrite it with "org" type
-    org_name_value = ""
-    if "org" in card and card["org"]:
-        # Only extract if it's not already the literal "org" or "biz" (type indicator)
-        org_val = str(card["org"]).strip()
-        if org_val not in ["org", "biz"]:
-            org_name_value = org_val
-    # Also check legacy fields for org name
-    if not org_name_value:
-        if "organization" in card and card["organization"]:
-            org_name_value = str(card["organization"]).strip()
-        elif "organization_name" in card and card["organization_name"]:
-            org_name_value = str(card["organization_name"]).strip()
-        elif "group" in card and card["group"]:
-            org_name_value = str(card["group"]).strip()
-    
-    # Extract biz/org (field 2) and determine sector (field 3)
-    # Use deterministic rule-first classification (NOT fuzzy NLP)
-    biz_org_value, sector_value = classify_card_deterministic(card)
-    
-    # Infer vertical from sector if not already set
-    # Only set vertical for ORG cards; preserve existing vertical if set
-    if "vertical" not in normalized or not normalized.get("vertical"):
-        inferred_vertical = sector_to_vertical(sector_value, biz_org_value)
-        if inferred_vertical:
-            normalized["vertical"] = inferred_vertical
-    
-    # Extract name (field 4)
-    name_value = ""
-    if "name" in card and card["name"]:
-        name_value = str(card["name"]).strip()
-    elif "contact_name" in card and card["contact_name"]:
-        name_value = str(card["contact_name"]).strip()
-    
-    # Extract univ (field 5)
-    univ_value = ""
-    if "univ" in card and card["univ"]:
-        univ_value = str(card["univ"]).strip()
-    elif "university" in card and card["university"]:
-        univ_value = str(card["university"]).strip()
-    elif "school" in card and card["school"]:
-        univ_value = str(card["school"]).strip()
-    
-    # Extract email (field 6) - always include even if empty
-    email_value = ""
-    if "email" in card:
-        email_value = str(card["email"]).strip() if card["email"] else ""
-    
-    # Extract phone (field 7)
-    phone_value = ""
-    if "phone" in card and card["phone"]:
-        phone_value = str(card["phone"]).strip()
-    elif "phone_number" in card and card["phone_number"]:
-        phone_value = str(card["phone_number"]).strip()
-    
-    # Build normalized card with fields in exact order: ig, biz/org, sector, name, univ, email, phone
-    # Note: Python dicts maintain insertion order (Python 3.7+)
-    # IMPORTANT: Only include the 7 standard fields, remove all legacy fields
-    normalized["ig"] = ig_value
-    # Set either "biz" or "org" field (not both)
-    if biz_org_value == "biz":
-        normalized["biz"] = "biz"
-    else:
-        normalized["org"] = "org"
-    normalized["sector"] = sector_value
-    normalized["name"] = name_value
-    normalized["univ"] = univ_value
-    normalized["email"] = email_value
-    normalized["phone"] = phone_value
-    
-    # Preserve org name separately for ID generation (before we remove legacy fields)
-    # This allows generate_card_id() to use the actual org name even though "org" field is now the type
-    if org_name_value:
-        normalized["org_name"] = org_name_value
-    
-    # Remove any legacy fields that might have been preserved
-    # Note: org_name is NOT removed - it's needed for ID generation
-    legacy_fields_to_remove = ["role", "tags", "chapter", "fraternity", "metadata", "insta", "other_social", 
-                               "instagram", "phone_number", "contact_name", "university", "school", 
-                               "organization", "organization_name", "group", "team", "faith_group", 
-                               "program", "department"]
-    for legacy_field in legacy_fields_to_remove:
-        normalized.pop(legacy_field, None)
-    
-    # Ensure type is set (default to person)
-    if "type" not in normalized:
-        normalized["type"] = card.get("type", "person")
-    
-    # Ensure id exists (after normalization so it uses correct fields)
-    if not normalized.get("id"):
-        normalized["id"] = generate_card_id(normalized)
-    
+    type_literals = {"org", "biz"}
+
+    ig_value = _first_nonempty_str(card, "ig", "insta", "instagram")
+    if not ig_value and isinstance(card.get("metadata"), dict):
+        ig_value = _first_nonempty_str(card["metadata"], "insta", "instagram")
+
+    entity_name = _first_nonempty_str(
+        card, "org", "biz", "organization", "organization_name", "group", "fraternity",
+        skip_literals=type_literals,
+    )
+
+    sector_value = _first_nonempty_str(card, "sector")
+    if not sector_value:
+        _, sector_value = classify_card_deterministic(card)
+    biz_org_kind, _ = classify_card_deterministic({**card, "sector": sector_value})
+
+    normalized: Dict[str, Any] = {
+        "ig": ig_value,
+        "sector": sector_value or "Interest-Based",
+        "name": _first_nonempty_str(card, "name", "contact_name"),
+        "univ": _first_nonempty_str(card, "univ", "university", "school"),
+        "email": str(card.get("email", "")).strip() if card.get("email") is not None else "",
+        "phone": _first_nonempty_str(card, "phone", "phone_number"),
+    }
+
+    if entity_name:
+        if biz_org_kind == "biz":
+            normalized["biz"] = entity_name
+        else:
+            normalized["org"] = entity_name
+
     return normalized
 
 
@@ -769,28 +682,45 @@ def store_card(
         allow_missing_references: If True, allow cards with missing references (for initial upload)
         upload_batch_id: Optional batch ID to track which upload this card came from
     """
-    # Normalize card
-    normalized = normalize_card(card)
-    
-    # Validate schema
-    is_valid, error = validate_card_schema(normalized)
+    card_data = normalize_card(card)
+
+    is_valid, error = validate_card_data(card_data)
     if not is_valid:
         return False, error, None
-    
-    # Resolve references (unless we're allowing missing refs for initial upload)
+
+    card_type = card.get("type", "person")
+    card_id = card.get("id") or generate_card_id({"type": card_type, **card_data})
+    sales_state = card.get("sales_state", "cold")
+    owner = card.get("owner")
+    vertical = card.get("vertical") or sector_to_vertical(
+        card_data.get("sector", ""), "biz" if card_data.get("biz") else "org"
+    )
+
+    full_card = {
+        "id": card_id,
+        "type": card_type,
+        "sales_state": sales_state,
+        "owner": owner,
+        **card_data,
+    }
+    if vertical:
+        full_card["vertical"] = vertical
+    if card_type in ("fraternity", "team") and "members" in card:
+        full_card["members"] = card["members"]
+    if card_type == "business" and "contacts" in card:
+        full_card["contacts"] = card["contacts"]
+
+    is_valid, error = validate_card_schema(full_card)
+    if not is_valid:
+        return False, error, None
+
     if not allow_missing_references:
-        missing, ref_error = resolve_card_references(conn, normalized)
+        missing, ref_error = resolve_card_references(conn, full_card)
         if ref_error:
             return False, ref_error, None
-    
-    card_id = normalized["id"]
-    card_type = normalized["type"]
-    sales_state = normalized.get("sales_state", "cold")
-    owner = normalized.get("owner")
-    
-    # Extract card_data (everything except id, type, sales_state, owner)
-    card_data = {k: v for k, v in normalized.items() 
-                  if k not in ["id", "type", "sales_state", "owner"]}
+
+    if vertical:
+        card_data = {**card_data, "vertical": vertical}
     
     try:
         with conn.cursor() as cur:
@@ -852,7 +782,7 @@ def store_card(
                 return False, "Failed to store card", None
             
             # Store relationships
-            store_relationships(conn, normalized)
+            store_relationships(conn, full_card)
             
             # Build stored card dict
             stored_card = {

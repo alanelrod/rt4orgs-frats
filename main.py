@@ -2850,29 +2850,25 @@ async def upload_cards(
     # PHASE 3: Re-classify Interest-Based cards with batch context
     reclassified_count = 0
     for idx, normalized in enumerate(normalized_cards):
-        card_id = normalized.get("id", "unknown")
-        card_data = {k: v for k, v in normalized.items() 
-                    if k not in ["id", "type", "sales_state", "owner", "vertical", "members", "contacts"]}
+        card_id = cards[idx].get("id") or normalized.get("name", f"card_{idx}")
         
         # If card is Interest-Based and we have batch context, try to improve classification
-        if card_data.get("sector") == "Interest-Based" and batch_context:
+        if normalized.get("sector") == "Interest-Based" and batch_context:
             # Re-classify with batch context
             new_biz_org, new_sector = classify_with_batch_context(normalized, batch_context)
             
             if new_sector != "Interest-Based":
-                # Update the normalized card
-                # Remove old biz/org
+                entity_name = normalized.get("org") or normalized.get("biz") or ""
+                normalized["sector"] = new_sector
                 if "biz" in normalized:
                     del normalized["biz"]
                 if "org" in normalized:
                     del normalized["org"]
-                
-                # Set new biz/org and sector
-                if new_biz_org == "biz":
-                    normalized["biz"] = "biz"
-                else:
-                    normalized["org"] = "org"
-                normalized["sector"] = new_sector
+                if entity_name:
+                    if new_biz_org == "biz":
+                        normalized["biz"] = entity_name
+                    else:
+                        normalized["org"] = entity_name
                 
                 reclassified_count += 1
                 print(f"   🔄 Re-classified {card_id}: Interest-Based → {new_sector}")
@@ -2882,10 +2878,11 @@ async def upload_cards(
     
     # PHASE 4: Validate and store all cards
     for idx, normalized in enumerate(normalized_cards):
-        card_id = normalized.get("id", "unknown")
-        
-        # Validate schema
-        is_valid, error = validate_card_schema(normalized)
+        original = cards[idx]
+        card_id = original.get("id") or normalized.get("name", f"card_{idx}")
+
+        from backend.cards import validate_card_data
+        is_valid, error = validate_card_data(normalized)
         if not is_valid:
             print(f"  ❌ Card {idx + 1}/{len(cards)} validation failed: {card_id} - {error}")
             errors.append({
@@ -2895,9 +2892,14 @@ async def upload_cards(
             })
             continue
         
-        # Store card (allow missing references for initial upload)
-        # Pass upload_batch_id to track which upload batch this card came from
-        success, error_msg, stored_card = store_card(conn, normalized, allow_missing_references=True, upload_batch_id=upload_batch_id)
+        payload = {**normalized, "type": original.get("type", "person")}
+        if original.get("id"):
+            payload["id"] = original["id"]
+        if original.get("vertical"):
+            payload["vertical"] = original["vertical"]
+        success, error_msg, stored_card = store_card(
+            conn, payload, allow_missing_references=True, upload_batch_id=upload_batch_id
+        )
         
         if success:
             print(f"  ✅ Card {idx + 1}/{len(cards)} stored: {card_id}")
